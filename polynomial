@@ -1,0 +1,152 @@
+import java.io.*;
+import java.math.BigInteger;
+import java.nio.file.*;
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+
+    // -------- Fraction with exact BigInteger arithmetic --------
+    static final class Frac {
+        BigInteger num, den; // den > 0
+        Frac() { this(BigInteger.ZERO, BigInteger.ONE); }
+        Frac(BigInteger n) { this(n, BigInteger.ONE); }
+        Frac(BigInteger n, BigInteger d) {
+            if (d.signum() < 0) { n = n.negate(); d = d.negate(); }
+            if (n.equals(BigInteger.ZERO)) { this.num = BigInteger.ZERO; this.den = BigInteger.ONE; }
+            else {
+                BigInteger g = n.gcd(d);
+                this.num = n.divide(g); this.den = d.divide(g);
+            }
+        }
+        Frac add(Frac o) {
+            return new Frac(this.num.multiply(o.den).add(o.num.multiply(this.den)),
+                            this.den.multiply(o.den));
+        }
+        Frac mul(Frac o) { return new Frac(this.num.multiply(o.num), this.den.multiply(o.den)); }
+        Frac mul(BigInteger k) { return new Frac(this.num.multiply(k), this.den); }
+    }
+
+    // -------- base decoding (2..36), allows underscores --------
+    static BigInteger decodeBase(String s, int base) {
+        BigInteger n = BigInteger.ZERO, B = BigInteger.valueOf(base);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '_') continue;
+            int d = Character.digit(c, 36);
+            if (d < 0 || d >= base) throw new IllegalArgumentException("digit out of range: " + c);
+            n = n.multiply(B).add(BigInteger.valueOf(d));
+        }
+        return n;
+    }
+
+    // -------- read file or stdin; strip BOM if present --------
+    static String readAll(String[] args) throws Exception {
+        byte[] bytes;
+        if (args.length > 0) bytes = Files.readAllBytes(Path.of(args[0]));
+        else {
+            try (ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192]; int r;
+                while ((r = System.in.read(buf)) != -1) bos.write(buf, 0, r);
+                bytes = bos.toByteArray();
+            }
+        }
+        // strip UTF-8 BOM
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            return new String(bytes, 3, bytes.length - 3, "UTF-8");
+        }
+        return new String(bytes, "UTF-8");
+    }
+
+    // -------- extract the substring of the "keys" object robustly --------
+    static String extractKeysObject(String json) {
+        int sk = indexOfIgnoreSpace(json, "\"keys\"");
+        if (sk < 0) return null;
+        int braceStart = json.indexOf('{', sk);
+        if (braceStart < 0) return null;
+        int depth = 0;
+        for (int i = braceStart; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return json.substring(braceStart, i + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    static int indexOfIgnoreSpace(String s, String needle) {
+        return Pattern.compile(Pattern.quote(needle)).matcher(s).find()
+                ? s.indexOf(needle) : -1;
+    }
+
+    // -------- parse k from the keys object --------
+    static int parseK(String keysObj) {
+        if (keysObj == null) return -1;
+        Matcher mk = Pattern.compile("\"k\"\\s*:\\s*(\\d+)", Pattern.DOTALL).matcher(keysObj);
+        return mk.find() ? Integer.parseInt(mk.group(1)) : -1;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String json = readAll(args);
+
+        // 1) find keys object and k
+        String keysObj = extractKeysObject(json);
+        int k = parseK(keysObj);
+        if (k < 1) {
+            System.err.println("missing keys.k");
+            return;
+        }
+
+        // 2) extract entries like "2": {"base":"15","value":"aed..."}
+        //    Flexible on whitespace and newlines.
+        Pattern ENTRY = Pattern.compile(
+            "\"(\\d+)\"\\s*:\\s*\\{\\s*\"base\"\\s*:\\s*\"(\\d+)\"\\s*,\\s*\"value\"\\s*:\\s*\"([0-9A-Za-z_]+)\"\\s*\\}",
+            Pattern.DOTALL
+        );
+        Matcher me = ENTRY.matcher(json);
+
+        final class P { long x; BigInteger y; P(long x, BigInteger y){ this.x=x; this.y=y; } }
+        List<P> pts = new ArrayList<>();
+
+        while (me.find()) {
+            long x = Long.parseLong(me.group(1));
+            int base = Integer.parseInt(me.group(2));
+            String val = me.group(3);
+            pts.add(new P(x, decodeBase(val, base)));
+        }
+
+        if (pts.size() < k) {
+            System.err.println("not enough roots: have " + pts.size() + ", need " + k);
+            return;
+        }
+
+        // 3) choose k points with smallest |x|
+        pts.sort(Comparator.comparingLong(p -> Math.abs(p.x)));
+        pts = pts.subList(0, k);
+
+        // 4) Lagrange interpolation at x = 0
+        Frac c = new Frac();
+        for (int i = 0; i < k; i++) {
+            long xi = pts.get(i).x;
+            Frac Li = new Frac(BigInteger.ONE, BigInteger.ONE);
+            for (int j = 0; j < k; j++) if (i != j) {
+                long xj = pts.get(j).x;
+                Li = Li.mul(new Frac(BigInteger.valueOf(-xj), BigInteger.valueOf(xi - xj)));
+            }
+            c = c.add(Li.mul(pts.get(i).y));
+        }
+
+        // 5) print integer if it simplifies; otherwise exact rational
+        if (!c.den.equals(BigInteger.ONE) && c.num.mod(c.den).equals(BigInteger.ZERO)) {
+            System.out.println(c.num.divide(c.den));
+        } else if (c.den.equals(BigInteger.ONE)) {
+            System.out.println(c.num);
+        } else {
+            System.out.println(c.num + "/" + c.den);
+        }
+    }
+}
